@@ -7,6 +7,7 @@ const DEFAULT_SKILL_VERSION = '1.0.3';
 const DEFAULT_KB_DIR = process.env.WEREAD_EXPORT_DIR?.trim() || 'D:/个人知识库/10-书籍/微信读书导入';
 const BOOK_DIR = `${DEFAULT_KB_DIR}/书籍`;
 const INDEX_PATH = `${DEFAULT_KB_DIR}/书籍索引.json`;
+const PROGRESS_INDEX_PATH = `${DEFAULT_KB_DIR}/阅读进度索引.json`;
 
 function env(name, fallback = '') {
   return process.env[name] && process.env[name].trim() ? process.env[name].trim() : fallback;
@@ -145,13 +146,78 @@ function normalizeShelf(data) {
   };
 }
 
-function loadIndex() {
-  if (!fs.existsSync(INDEX_PATH)) return {};
+function loadJson(filePath) {
+  if (!fs.existsSync(filePath)) return {};
   try {
-    return JSON.parse(fs.readFileSync(INDEX_PATH, 'utf8'));
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return {};
   }
+}
+
+function loadIndex() {
+  return loadJson(INDEX_PATH);
+}
+
+function loadProgressIndex() {
+  return loadJson(PROGRESS_INDEX_PATH);
+}
+
+function writeJson(filePath, value) {
+  fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf8');
+}
+
+function progressSnapshot(data) {
+  const p = data?.book || {};
+  return {
+    progress: Number(p.progress ?? 0),
+    isStartReading: Number(p.isStartReading ?? 0),
+    updateTime: p.updateTime || 0,
+    recordReadingTime: p.recordReadingTime || 0,
+    finishTime: p.finishTime || 0,
+    chapterUid: p.chapterUid || null,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+async function collectProgressIndex(books, progressIndex = {}) {
+  let changed = 0;
+  for (const book of books) {
+    const bookId = String(book.bookId || '');
+    if (!bookId || progressIndex[bookId]) continue;
+    try {
+      const data = await apiCall('/book/getprogress', { bookId });
+      progressIndex[bookId] = progressSnapshot(data);
+    } catch (err) {
+      progressIndex[bookId] = {
+        error: String(err?.message || err),
+        syncedAt: new Date().toISOString(),
+      };
+    }
+    changed += 1;
+    if (changed % 25 === 0) {
+      writeJson(PROGRESS_INDEX_PATH, progressIndex);
+    }
+  }
+  if (changed > 0) {
+    writeJson(PROGRESS_INDEX_PATH, progressIndex);
+  }
+  return progressIndex;
+}
+
+function classifyReadingStatus(book, progressInfo = {}) {
+  const progress = Number(progressInfo.progress ?? NaN);
+  const isStarted = Number(progressInfo.isStartReading ?? NaN);
+  if (book.finishReading || progress === 100 || progressInfo.finishTime) {
+    return { key: 'finished', label: '已读完' };
+  }
+  if (progress > 0 || isStarted === 1) {
+    return { key: 'reading', label: '在读' };
+  }
+  if (progress === 0 || isStarted === 0) {
+    return { key: 'notStarted', label: '未开始' };
+  }
+  return { key: 'unknown', label: '未知' };
 }
 
 async function collectReviews(bookId) {
@@ -293,11 +359,23 @@ function renderBookMarkdown({ info, progress, chapters, bookmarks, reviews }) {
   return lines.join('\n');
 }
 
-function renderShelfMarkdown(shelfData, notebooks = []) {
+function renderShelfMarkdown(shelfData, notebooks = [], progressIndex = {}) {
   const shelf = normalizeShelf(shelfData);
   const noteMap = new Map();
   for (const item of notebooks) {
     noteMap.set(String(item.bookId), item);
+  }
+  const groups = {
+    reading: [],
+    notStarted: [],
+    finished: [],
+    unknown: [],
+  };
+
+  for (const book of shelf.books) {
+    const progress = progressIndex[String(book.bookId)] || {};
+    const status = classifyReadingStatus(book, progress);
+    groups[status.key].push({ book, progress, status });
   }
 
   const lines = [];
@@ -308,24 +386,45 @@ function renderShelfMarkdown(shelfData, notebooks = []) {
   lines.push(`- 专辑/有声书数：${shelf.albums.length}`);
   lines.push(`- 文章收藏：${shelf.mpCount}`);
   lines.push(`- 有笔记书目：${notebooks.length}`);
-  lines.push('');
-  lines.push('## 书架');
+  lines.push(`- 已读完：${groups.finished.length}`);
+  lines.push(`- 在读：${groups.reading.length}`);
+  lines.push(`- 未开始：${groups.notStarted.length}`);
+  lines.push(`- 状态未知：${groups.unknown.length}`);
   lines.push('');
 
-  shelf.books.forEach((book, idx) => {
-    const note = noteMap.get(String(book.bookId));
-    lines.push(`${idx + 1}. ${book.title || ''} — ${book.author || ''}`);
-    lines.push(`   - bookId：${book.bookId}`);
-    if (book.category) lines.push(`   - 分类：${book.category}`);
-    if (book.readUpdateTime) lines.push(`   - 最近阅读：${toDate(book.readUpdateTime)}`);
-    if (book.finishReading) lines.push('   - 状态：已读完');
-    if (book.isTop) lines.push('   - 置顶：是');
-    if (book.secret) lines.push('   - 私密：是');
-    if (note) {
-      lines.push(`   - 笔记：总${Number(note.reviewCount || 0) + Number(note.noteCount || 0) + Number(note.bookmarkCount || 0)} / 想法${note.reviewCount || 0} / 划线${note.noteCount || 0} / 书签${note.bookmarkCount || 0}`);
+  const renderBookList = (title, items) => {
+    lines.push(`## ${title}`);
+    lines.push('');
+    if (!items.length) {
+      lines.push('- 无');
+      lines.push('');
+      return;
     }
-    lines.push(`   - 打开：weread://reading?bId=${book.bookId}`);
-  });
+    items.forEach(({ book, progress, status }, idx) => {
+      const note = noteMap.get(String(book.bookId));
+      lines.push(`${idx + 1}. ${book.title || ''} — ${book.author || ''}`);
+      lines.push(`   - bookId：${book.bookId}`);
+      lines.push(`   - 状态：${status.label}`);
+      if (Number.isFinite(Number(progress.progress))) lines.push(`   - 进度：${Number(progress.progress)}%`);
+      if (book.category) lines.push(`   - 分类：${book.category}`);
+      if (progress.updateTime) lines.push(`   - 最近阅读：${toDate(progress.updateTime)}`);
+      else if (book.readUpdateTime) lines.push(`   - 最近阅读：${toDate(book.readUpdateTime)}`);
+      if (progress.recordReadingTime) lines.push(`   - 累计阅读：${minutesFromSeconds(progress.recordReadingTime)}`);
+      if (progress.finishTime) lines.push(`   - 读完时间：${toDate(progress.finishTime)}`);
+      if (book.isTop) lines.push('   - 置顶：是');
+      if (book.secret) lines.push('   - 私密：是');
+      if (note) {
+        lines.push(`   - 笔记：总${Number(note.reviewCount || 0) + Number(note.noteCount || 0) + Number(note.bookmarkCount || 0)} / 想法${note.reviewCount || 0} / 划线${note.noteCount || 0} / 书签${note.bookmarkCount || 0}`);
+      }
+      lines.push(`   - 打开：weread://reading?bId=${book.bookId}`);
+    });
+    lines.push('');
+  };
+
+  renderBookList('在读', groups.reading);
+  renderBookList('未开始', groups.notStarted);
+  renderBookList('已读完', groups.finished);
+  renderBookList('状态未知', groups.unknown);
 
   if (shelf.albums.length) {
     lines.push('');
@@ -397,6 +496,7 @@ async function syncAll() {
   ensureDirSync(DEFAULT_KB_DIR);
   ensureDirSync(BOOK_DIR);
   const index = loadIndex();
+  const progressIndex = loadProgressIndex();
   const [shelfData, notebooks] = await Promise.all([
     apiCall('/shelf/sync'),
     collectNotebooks(),
@@ -410,6 +510,8 @@ async function syncAll() {
       targets.push({ bookId: item.bookId, title: item.book?.title, author: item.book?.author });
     }
   }
+
+  await collectProgressIndex(targets, progressIndex);
 
   const exported = [];
   for (const book of targets) {
@@ -426,21 +528,29 @@ async function syncAll() {
     }
   }
 
-  const shelfMarkdown = renderShelfMarkdown(shelfData, notebooks);
+  const statusCounts = { finished: 0, reading: 0, notStarted: 0, unknown: 0 };
+  for (const book of shelf.books) {
+    const status = classifyReadingStatus(book, progressIndex[String(book.bookId)] || {});
+    statusCounts[status.key] += 1;
+  }
+
+  const shelfMarkdown = renderShelfMarkdown(shelfData, notebooks, progressIndex);
   const notebookMarkdown = renderNotebookIndex(notebooks);
   fs.writeFileSync(`${DEFAULT_KB_DIR}/书架总览.md`, shelfMarkdown, 'utf8');
   fs.writeFileSync(`${DEFAULT_KB_DIR}/有笔记书目.md`, notebookMarkdown, 'utf8');
   fs.writeFileSync(INDEX_PATH, JSON.stringify(index, null, 2), 'utf8');
+  fs.writeFileSync(PROGRESS_INDEX_PATH, JSON.stringify(progressIndex, null, 2), 'utf8');
   fs.writeFileSync(`${DEFAULT_KB_DIR}/同步摘要.json`, JSON.stringify({
     syncedAt: new Date().toISOString(),
     shelfTotal: shelf.total,
     bookCount: shelf.books.length,
     albumCount: shelf.albums.length,
     notebookCount: notebooks.length,
+    statusCounts,
     exported,
   }, null, 2), 'utf8');
 
-  return { shelf, notebooks, exported };
+  return { shelf, notebooks, exported, statusCounts };
 }
 
 async function exportBook(keywordOrId) {
@@ -503,6 +613,7 @@ async function main() {
     console.log(JSON.stringify({
       shelfTotal: result.shelf.total,
       notebookCount: result.notebooks.length,
+      statusCounts: result.statusCounts,
       exportedCount: result.exported.length,
     }, null, 2));
     return;

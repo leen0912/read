@@ -7,6 +7,7 @@ The tool treats WeChat Reading as a source, not as the center of the knowledge s
 ## What It Exports
 
 - Shelf overview
+- Reading status groups: finished, reading, not started, unknown
 - Books with reading progress
 - Personal highlights
 - Personal thoughts and reviews
@@ -77,10 +78,12 @@ The sync command writes:
 - `书架总览.md`
 - `有笔记书目.md`
 - `书籍索引.json`
+- `阅读进度索引.json`
 - `同步摘要.json`
 - `书籍/*.md`
+
+The shelf overview is grouped by reading status. This keeps the shelf from being mistaken for a finished-books list.
 
 ## Privacy
 
 Do not commit exported Markdown files or API keys. They can contain private reading history, highlights, and personal notes.
-
