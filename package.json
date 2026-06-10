@@ -1,0 +1,19 @@
+{
+  "name": "weread-knowledge-sync",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Export WeChat Reading shelf, notes, highlights, and reading metadata into a local Markdown knowledge base.",
+  "bin": {
+    "weread-knowledge-sync": "./tools/weread-export.mjs"
+  },
+  "scripts": {
+    "check": "node --check ./tools/weread-export.mjs",
+    "search": "node ./tools/weread-export.mjs search",
+    "sync": "node ./tools/weread-export.mjs sync"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
